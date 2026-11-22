@@ -1,0 +1,22 @@
+# Agent contract
+
+- Read the nearest README for commands and ARCHITECTURE.md for design decisions.
+- Use the pinned devenv environment and repository just commands.
+[% if 'python' in languages %]
+- For Python features follow “Build your first feature” in src/python/README.md.
+  Put the behavior and its tests in the same uv workspace and use the frozen lock.
+[% endif %]
+[% if workflows %]
+- Authored records own state. Create and synchronize through the repository commands.
+  Preserve generated Insitu regions when editing records.
+[% endif %]
+[% if 'planning' in workflows %]
+- Task parents expose immediate children. Preserve stable task paths.
+[% endif %]
+[% if 'reference' in workflows %]
+- Keep supporting evidence in reference records and link them from the relevant text.
+[% endif %]
+- Run just check before handoff and report any checks that could not run.
+[% if secrets %]
+- Resolve secrets only for commands that need them. Keep credentials out of tracked files.
+[% endif %]

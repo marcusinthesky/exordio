@@ -1,0 +1,3 @@
+# Pathsel for Bun
+
+Implement Pathsel in TypeScript for Bun. Follow the supplied case011 PRD and interface contract. Publish the built ES module as the package pathsel with root exports search and compile and a functions subpath. Run bun run build at the repository root. External consumers use package-name imports. Use JSON objects, arrays, strings, numbers, booleans and null for Python data. Use Error subclasses for ValueError subclasses and retain the documented lex_position property. Use JavaScript constructors for dict_cls. Use signature(...specs)(fn) on provider methods with the provider as this. Preserve the query language and error categories. Include product tests.

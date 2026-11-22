@@ -17,3 +17,16 @@ For each dimension choose A, B, or tie and cite a file and concrete behavior.
 Repeat with reversed presentation order in a fresh session. Map decisions
 back to submissions and refer inconsistent preferences to a human reviewer.
 Report preferences and ties per dimension alongside the native binary reward.
+
+## Go and Rust development cases
+
+- For Go `case013`, check whether the root build and documented invocation
+  produce the required CLI. In the source review, trace one record operation
+  and one stdio request to the code that implements them.
+- For Rust `case027`, check how a caller builds and invokes the CLI from their
+  own directory. In the source review, trace index creation, search results,
+  and service startup and shutdown. Compare the documented output and exit
+  behavior with the public contract.
+
+Keep these observations under the three review dimensions. The native
+acceptance suite determines the functional score for both cases.

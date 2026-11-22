@@ -8,8 +8,41 @@ description: Python workspace and repository scripts.
 The example application imports the shared `example_core` library. Both use a
 `src` layout and share this directory's `uv.lock`; the library ships `py.typed`.
 The sample package identifiers are stable so the complete lock is reusable.
-Rename them together with their imports and regenerate the lock when adopting
-your own domain vocabulary.
+Read the package manifests for direct dependencies. For a compact view of
+resolved versions, run `uv tree --project src/python --offline --frozen --depth 1`
+from the repository root. uv manages the generated lockfile.
+When the contract specifies a public import or console command, use that name
+in the first test. Verify the installed import as a caller would. For the
+starter this is `src/python/.venv/bin/python -I -c 'from example_core import greet'`
+from the repository root.
+
+## Build your first feature
+
+Start with a behavior in `packages/example_core/tests/`. Change the expected
+result and run the focused test from the repository root:
+
+```bash
+(cd src/python && uv run --offline --frozen --all-packages pytest packages/example_core/tests)
+```
+
+Implement the behavior in `packages/example_core/src/example_core/`. Call it
+from `apps/example_app/src/example_app/` and update the CLI test under
+`apps/example_app/tests/`. Run `just python::run Ada` with an input for your
+feature, then `just check`. These paths are relative to `src/python/`.
+
+If you add a launcher at the repository root, select the uv project explicitly.
+For the starter CLI the command from the root is:
+
+```bash
+env -u PYTHONPATH -u PYTHONHOME -u VIRTUAL_ENV uv run --project src/python --offline --frozen --package example-app python -m example_app Ada
+```
+
+After setup, test your documented launcher from the root with an input of your
+choice. A passing workspace test can exercise the module without invoking that launcher.
+
+For a renamed package update both manifests, source and test imports, uv workspace
+dependency, wheel package paths, console entry point and the `python::run`
+recipe in this directory's justfile. Run `uv lock` here after manifest changes.
 
 Run from the repository root:
 

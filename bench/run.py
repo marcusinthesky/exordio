@@ -26,8 +26,19 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 UPSTREAM_COMMIT = "c10b60ca3f2d9498a7e2dfea6b4a881037a0cccc"
-CASES = {"case001": "python", "case002": "python", "case003": "typescript", "case012": "typescript"}
+DEFAULT_CASES = {
+    "case001": "python",
+    "case002": "python",
+    "case003": "typescript",
+    "case012": "typescript",
+}
+NATIVE_CASES = {"case013": "go", "case027": "rust"}
+CASES = DEFAULT_CASES | NATIVE_CASES
 ARMS = ("blank", "exordio")
+NATIVE_ARMS = ("blank", "native", "exordio")
+# Reference prices reproduce the per-response estimates in the Luna Python pilot.
+REFERENCE_USD_PER_MILLION = {"cache_hit": 0.01, "uncached_input": 0.10, "output": 0.50}
+AA_TOKEN_MIX = {"cache_hit": 0.7, "uncached_input": 0.2, "output": 0.1}
 
 
 def read_json(path: Path):
@@ -75,6 +86,7 @@ def tree_identity(root: Path) -> dict:
 
 def configuration(path: Path) -> dict:
     defaults = {
+        "cases": list(DEFAULT_CASES),
         "seed": 42,
         "agent_timeout_sec": 7200,
         "test_timeout_sec": 7200,
@@ -91,9 +103,15 @@ def configuration(path: Path) -> dict:
             raise ValueError(f"set {key} explicitly in the config")
     if not re.fullmatch(r"[0-9a-f]{40}", config["template_ref"]):
         raise ValueError("template_ref must be a full commit SHA")
-    config.update(
-        model="openai-codex:gpt-6-luna", reasoning_effort="medium", cases=list(CASES), repetitions=3
-    )
+    cases = config["cases"]
+    if (
+        not isinstance(cases, list)
+        or not cases
+        or any(not isinstance(case, str) or case not in CASES for case in cases)
+        or len(cases) != len(set(cases))
+    ):
+        raise ValueError("cases must be a nonempty list of distinct supported case IDs")
+    config.update(model="openai-codex:gpt-6-luna", reasoning_effort="medium", repetitions=3)
     for key in ("repetitions", "seed", "agent_timeout_sec", "test_timeout_sec", "stall_window_sec"):
         value = config[key]
         minimum = 0 if key in ("seed", "stall_window_sec") else 1
@@ -108,7 +126,7 @@ def schedule(cases: list[str], repetitions: int, seed: int) -> list[dict]:
         {"id": f"{case}-{rep:02d}-{arm}", "case": case, "repetition": rep, "arm": arm}
         for case in cases
         for rep in range(1, repetitions + 1)
-        for arm in ARMS
+        for arm in (NATIVE_ARMS if case in NATIVE_CASES else ARMS)
     ]
     random.Random(seed).shuffle(jobs)
     return jobs
@@ -208,19 +226,46 @@ def initialize_blank(container) -> None:
     checked_exec(container, "git -C /app init --quiet --initial-branch=main")
 
 
+def initialize_native(container, language: str) -> None:
+    command = {
+        "go": "GOTOOLCHAIN=local GOWORK=off go mod init example.com/benchmark-project",
+        "rust": "cargo init --vcs none --bin --edition 2024 --name benchmark_project .",
+    }[language]
+    checked_exec(container, "cd /app && " + command)
+
+
+def check_native_toolchain(container, language: str) -> None:
+    tool = {"go": "go", "rust": "cargo"}[language]
+    checked_exec(
+        container,
+        f'compiler="$(command -v {tool})"; guard="$(command -v uv)"; '
+        'printf "Native tool: %s\nUpstream uv guard: %s\n" "$compiler" "$guard"; '
+        f'test "$compiler" = /opt/exordio-toolchain/bin/{tool} '
+        '&& test "$guard" = /opt/cbrun/bin/uv',
+    )
+
+
 def prepared_image(
     runner, base: str, seed: Path, language: str, destination: Path, upstream: Path, case_id: str
 ) -> str:
     """Build the treatment in /app and check it offline before accepting the image."""
+    target = "native-exordio" if case_id in NATIVE_CASES else "exordio"
+    image = build_starter_image(base, seed, destination / f"{case_id}-exordio.iid", target)
+    validate_prepared_image(runner, image, language, upstream, case_id)
+    return image
+
+
+def build_starter_image(base: str, seed: Path, image_id: Path, target: str) -> str:
     tag = "exordio-base:" + base.removeprefix("sha256:")
     subprocess.run(["docker", "tag", base, tag], check=True)
-    image_id = destination / f"{language}.iid"
     subprocess.run(
         [
             "docker",
             "build",
             "--build-arg",
             f"BASE_IMAGE={tag}",
+            "--target",
+            target,
             "--iidfile",
             str(image_id),
             "-f",
@@ -229,9 +274,7 @@ def prepared_image(
         ],
         check=True,
     )
-    image = image_id.read_text().strip()
-    validate_prepared_image(runner, image, language, upstream, case_id)
-    return image
+    return image_id.read_text().strip()
 
 
 def validate_prepared_image(
@@ -241,11 +284,22 @@ def validate_prepared_image(
     try:
         checked_exec(container, "tar -C /app -xf /opt/exordio-starter.tar")
         checked_exec(container, "test ! -e /tests/final && git -C /app rev-parse --git-dir")
-        checked_exec(
-            container,
-            f'cd /app && PATH="$(cat /etc/exordio-profile)/bin:$PATH" just {language}::test',
-        )
-        if language == "python":
+        if language in NATIVE_CASES.values():
+            check_native_toolchain(container, language)
+            monitor = runner.AccessMonitor(container.container_id)
+            monitor.start()
+            try:
+                checked_exec(container, f"cd /app && just {language}::test")
+                checked_exec(container, f"cd /app && just {language}::build")
+            finally:
+                events = monitor.stop()
+            if monitor.infra_error or events:
+                raise ValueError(f"native monitor rejected the prepared {language} toolchain")
+        elif language == "python":
+            checked_exec(
+                container,
+                'cd /app && PATH="$(cat /etc/exordio-profile)/bin:$PATH" just python::test',
+            )
             # Create a harmless protected file even in images stripped of every banned package.
             module = runner.load_denylist(upstream / "benchmark/cases" / case_id).import_ban[0]
             location = container.exec("python3 -c 'import site; print(site.getsitepackages()[0])'")
@@ -273,7 +327,11 @@ def validate_prepared_image(
                 for event in events
             ):
                 raise ValueError("native monitor could not attribute the controlled Python access")
-        else:
+        elif language == "typescript":
+            checked_exec(
+                container,
+                'cd /app && PATH="$(cat /etc/exordio-profile)/bin:$PATH" just typescript::test',
+            )
             hooks = upstream / "benchmark/coding_bench_harbor"
             for name in (
                 "_cb_import_block.cjs",
@@ -339,6 +397,8 @@ def prepare(config_path: Path, destination: Path) -> None:
         for language in sorted({CASES[case] for case in config["cases"]}):
             seed = destination / "seeds" / language
             render_seed(ROOT, config["template_ref"], seed, language)
+            if not (seed / "src" / language).is_dir():
+                raise ValueError(f"template_ref does not render the selected {language} starter")
         images = {}
         for case_id in config["cases"]:
             print(f"Preparing {case_id} (no model calls)", flush=True)
@@ -364,6 +424,13 @@ def prepare(config_path: Path, destination: Path) -> None:
                 Path(config["zero2repo"]),
                 case_id,
             )
+            if case_id in NATIVE_CASES:
+                images[case_id]["control_agent_image"] = build_starter_image(
+                    image.agent_image_id,
+                    destination / "seeds" / language,
+                    destination / f"{case_id}-control.iid",
+                    "native-controls",
+                )
             images[case_id]["prepared_image_seconds"] = time.monotonic() - setup_start
         campaign = {
             "schema": 3,
@@ -373,6 +440,11 @@ def prepare(config_path: Path, destination: Path) -> None:
                 "pydantic_ai": importlib.metadata.version("pydantic-ai-slim"),
                 "workspace": "/app",
                 "sub_agents": False,
+                "model_response_limit": None,
+                "repo_context": {
+                    "walk_up": "repo_root",
+                    "autoload_symlink_roots": ["/app/.agents"],
+                },
                 "container_filesystem": "unrestricted",
             },
             "review_rubric": (ROOT / "bench/rubric.md").read_text(),
@@ -394,9 +466,12 @@ def prepare(config_path: Path, destination: Path) -> None:
         )
         for job in schedule(config["cases"], 1, config["seed"]):
             result = execute_trial(runner, campaign, job, destination, limits, smoke=True)
+            smoke_dir = destination / "smoke" / job["id"]
+            write_json(smoke_dir / "trial.json", result)
             if not valid(result) or result["reward"] != 0 or result.get("judge_exit_code") is None:
                 raise ValueError(
-                    f"native judge smoke failed for {job['id']}: {result.get('error')}"
+                    f"native judge did not reject the empty submission: "
+                    f"see {smoke_dir / 'trial.json'}"
                 )
         write_json(destination / "campaign.json", campaign)
         (destination / "campaign.sha256").write_text(
@@ -414,9 +489,32 @@ def valid(result: dict) -> bool:
     )
 
 
+def executed_test_counts(report: object) -> dict | None:
+    if not isinstance(report, dict):
+        return None
+    final = report.get("final")
+    if not isinstance(final, dict) or final.get("counts_parsed") is not True:
+        return None
+    counts = {
+        name: final.get(f"{name}_count")
+        for name in ("total", "passed", "failed", "error", "skipped")
+    }
+    if any(type(value) is not int or value < 0 for value in counts.values()):
+        return None
+    if counts["total"] == 0 or counts["total"] != sum(
+        counts[name] for name in ("passed", "failed", "error")
+    ):
+        return None
+    return counts
+
+
 def summarize(plan: list[dict], results: dict[str, dict]) -> dict:
     summary = {}
-    for arm in ARMS:
+    arms = NATIVE_ARMS if any(job["arm"] == "native" for job in plan) else ARMS
+    blended_rate = sum(
+        share * REFERENCE_USD_PER_MILLION[kind] for kind, share in AA_TOKEN_MIX.items()
+    )
+    for arm in arms:
         jobs = [job for job in plan if job["arm"] == arm]
         rows = [results[job["id"]] for job in jobs if job["id"] in results]
         scored = [row for row in rows if valid(row)]
@@ -424,6 +522,7 @@ def summarize(plan: list[dict], results: dict[str, dict]) -> dict:
         usage = [row.get("token_usage", {}) for row in rows]
         tokens = [row.get("total_tokens") if row.get("complete") else None for row in usage]
         costs = [row.get("cost_usd") if row.get("complete") else None for row in usage]
+        total_tokens = sum_known(tokens) if len(rows) == len(jobs) else None
         summary[arm] = {
             "planned": len(jobs),
             "completed": len(rows),
@@ -438,7 +537,15 @@ def summarize(plan: list[dict], results: dict[str, dict]) -> dict:
             "solve_seconds": sum_known([row.get("solve_seconds") for row in rows])
             if len(rows) == len(jobs)
             else None,
-            "total_tokens": sum_known(tokens) if len(rows) == len(jobs) else None,
+            "total_tokens": total_tokens,
+            "aa_input_equivalent_tokens": round(
+                total_tokens * blended_rate / REFERENCE_USD_PER_MILLION["uncached_input"], 2
+            )
+            if total_tokens is not None
+            else None,
+            "aa_reference_cost_usd": round(total_tokens * blended_rate / 1_000_000, 9)
+            if total_tokens is not None
+            else None,
             "cost_usd": sum_known(costs) if len(rows) == len(jobs) else None,
             "usage_complete": sum(bool(row.get("complete")) for row in usage),
         }
@@ -457,8 +564,18 @@ def summarize(plan: list[dict], results: dict[str, dict]) -> dict:
                 differences.append(pair["exordio"] - pair["blank"])
         by_case[case] = {
             "repetitions": repetitions,
+            "attempt_diagnostics": {
+                job["id"]: {
+                    "terminal_status": row.get("terminal_status"),
+                    "judge_error": bool(row.get("judge_error")),
+                    "executed_tests": row.get("executed_tests"),
+                }
+                for job in plan
+                if job["case"] == case and (row := results.get(job["id"])) is not None
+            },
             "passes": {
-                arm: sum(pair.get(arm) == 1 for pair in repetitions.values()) for arm in ARMS
+                arm: sum(pair.get(arm) == 1 for pair in repetitions.values())
+                for arm in (NATIVE_ARMS if case in NATIVE_CASES else ARMS)
             },
             "paired_difference": sum(differences) / len(repetitions)
             if len(differences) == len(repetitions)
@@ -471,13 +588,31 @@ def summarize(plan: list[dict], results: dict[str, dict]) -> dict:
             b = results.get(job["id"].removesuffix("blank") + "exordio", {})
             if valid(a) and valid(b):
                 paired.append(b["reward"] - a["reward"])
-    complete = len(paired) * 2 == len(plan) and bool(plan)
+    complete = bool(plan) and all(valid(results.get(job["id"], {})) for job in plan)
+    native_differences = []
+    for job in plan:
+        if job["arm"] == "native":
+            a = results.get(job["id"], {})
+            b = results.get(job["id"].removesuffix("native") + "exordio", {})
+            if valid(a) and valid(b):
+                native_differences.append(b["reward"] - a["reward"])
     return {
         "arms": summary,
+        "aa_reference_pricing": {
+            "token_mix": AA_TOKEN_MIX,
+            "usd_per_million": REFERENCE_USD_PER_MILLION,
+            "blended_usd_per_million": blended_rate,
+        },
         "cases": by_case,
         "valid_pairs": len(paired),
         "complete": complete,
-        "paired_pass_rate_difference": sum(paired) / len(paired) if complete else None,
+        "paired_pass_rate_difference": sum(paired) / len(paired) if complete and paired else None,
+        "valid_native_pairs": len(native_differences),
+        "native_paired_pass_rate_difference": (
+            sum(native_differences) / len(native_differences)
+            if complete and native_differences
+            else None
+        ),
     }
 
 
@@ -496,7 +631,14 @@ def report(destination: Path) -> dict:
     for job in campaign["plan"]:
         path = destination / "runs" / job["id"] / "trial.json"
         if path.is_file():
-            results[job["id"]] = read_json(path)
+            row = read_json(path)
+            native_report = path.with_name("final_report.json")
+            if valid(row) and not row.get("judge_error") and native_report.is_file():
+                try:
+                    row["executed_tests"] = executed_test_counts(read_json(native_report))
+                except (OSError, ValueError):
+                    row["executed_tests"] = None
+            results[job["id"]] = row
         elif path.parent.exists():
             interrupted.append(job["id"])
     summary = summarize(campaign["plan"], results)
@@ -548,9 +690,10 @@ def execute_campaign(destination: Path, campaign: dict) -> None:
             image = record["image"]
             if tree_identity(Path(image["tests_cache_dir"])) != record["tests"]:
                 raise ValueError("hidden test cache changed; prepare a new campaign")
-            prepared = record.get("prepared_agent_image")
-            if prepared and runner.image_identity(prepared)["id"] != prepared:
-                raise ValueError("frozen prepared image is unavailable")
+            for key in ("prepared_agent_image", "control_agent_image"):
+                image_id = record.get(key)
+                if image_id and runner.image_identity(image_id)["id"] != image_id:
+                    raise ValueError(f"frozen {key} is unavailable")
             for key in ("agent_image_id", "deliverable_image"):
                 if runner.image_identity(image[key])["id"] != image[key]:
                     raise ValueError("frozen image is unavailable")
@@ -579,11 +722,16 @@ def execute_trial(
     runner, campaign: dict, job: dict, destination: Path, limits, *, smoke=False
 ) -> dict:
     config = campaign["config"]
-    image_data = campaign["images"][job["case"]]["image"]
+    record = campaign["images"][job["case"]]
+    image_data = record["image"]
+    native_language = NATIVE_CASES.get(job["case"])
     prepared = job["arm"] == "exordio"
     if prepared:
-        prepared_id = campaign["images"][job["case"]]["prepared_agent_image"]
-        image_data = image_data | {"agent_image": prepared_id, "agent_image_id": prepared_id}
+        image_id = record["prepared_agent_image"]
+        image_data = image_data | {"agent_image": image_id, "agent_image_id": image_id}
+    elif native_language:
+        image_id = record["control_agent_image"]
+        image_data = image_data | {"agent_image": image_id, "agent_image_id": image_id}
     image = runner.AgentImage(
         **(
             image_data
@@ -600,12 +748,19 @@ def execute_trial(
         start = time.monotonic()
         try:
             outcome = native_setup(container, invocation, out_dir=out_dir)
-            if (outcome is None or outcome.exit_code == 0) and prepared:
+            if outcome is not None and outcome.exit_code != 0:
+                return outcome
+            if native_language:
+                check_native_toolchain(container, native_language)
+            if prepared:
                 checked_exec(container, "tar -C /app -xf /opt/exordio-starter.tar")
-            elif outcome is None or outcome.exit_code == 0:
+            else:
+                if native_language:
+                    checked_exec(container, "test ! -e /opt/exordio-starter.tar")
                 initialize_blank(container)
-            if outcome is None or outcome.exit_code == 0:
-                checked_exec(container, "install -d -m 0700 /run/pydantic-ai")
+                if job["arm"] == "native":
+                    initialize_native(container, native_language)
+            checked_exec(container, "install -d -m 0700 /run/pydantic-ai")
             return outcome
         finally:
             preparation_seconds = time.monotonic() - start
@@ -625,7 +780,7 @@ def execute_trial(
         from bench.subscription import solve
 
         env = None
-        if prepared:
+        if prepared and not native_language:
             path = container.exec(
                 'printf "%s/bin:%s" "$(cat /etc/exordio-profile)" "$PATH"', timeout_sec=10
             )
@@ -680,11 +835,13 @@ def execute_trial(
             "terminal_status": "error",
             "error": f"{type(exc).__name__}: {exc}",
         }
-    total_tokens = sum_known(usage)
     result["token_usage"] = {
-        "complete": total_tokens is not None,
-        "total_tokens": total_tokens,
+        "complete": bool(usage) and all(round_["complete"] for round_ in usage),
+        "total_tokens": sum_known(
+            [round_["total_tokens"] for round_ in usage if round_["model_responses"]]
+        ),
         "cost_usd": None,
+        "rounds": usage,
     }
     result["preparation_seconds"] = preparation_seconds
     return result

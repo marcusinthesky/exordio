@@ -54,3 +54,11 @@ site:
 # Preview at http://127.0.0.1:8000.
 site-serve:
     {{ uv }} zensical serve --dev-addr 127.0.0.1:8000
+
+# Prepare, run or report the clean-checkout Python handoff pilot.
+handoff *args:
+    {{ uv }} --group bench python -m bench.handoff "$@"
+
+# Replay saved submissions through the deterministic judge with Pydantic Evals.
+handoff-audit *args:
+    {{ uv }} --group bench python -m bench.handoff_audit "$@"

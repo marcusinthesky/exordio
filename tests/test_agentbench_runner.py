@@ -157,6 +157,47 @@ def test_native_setup_failure_is_not_a_model_failure(campaign) -> None:
     assert sum(arm["missing"] for arm in summary["arms"].values()) == 1
 
 
+@pytest.mark.parametrize(
+    ("case_id", "init"),
+    [("case013", "go mod init"), ("case027", "cargo init")],
+)
+@pytest.mark.parametrize("arm", ["blank", "native", "exordio"])
+def test_native_trial_seeds_only_its_starter(campaign, case_id, init, arm) -> None:
+    destination, data, runner, _ = campaign
+    record = data["images"]["case001"]
+    record["control_agent_image"] = "sha256:control"
+    record["image"]["case_id"] = case_id
+    data["images"] = {case_id: record}
+    data["prompts"][case_id] = data["prompts"]["case001"]
+    runner._run_solve = Mock()
+    runner.CONTAINER_SUBMIT_PATH = "/logs/agent/submit"
+    container = SimpleNamespace(
+        exec=Mock(return_value=SimpleNamespace(exit_code=0, tail="")),
+        write_file=Mock(),
+    )
+    runner.ExecResult = lambda code: SimpleNamespace(exit_code=code)
+
+    def trial(case, **kwargs):
+        assert case.name == case_id
+        image = runner.ensure_agent_image()
+        assert image.agent_image_id == ("sha256:prepared" if arm == "exordio" else "sha256:control")
+        runner._run_agent_setup(container, object(), out_dir=kwargs["out_dir"])
+        runner._run_solve(container, object())
+        return SimpleNamespace(to_dict=lambda: {"run_valid": True, "setup_ok": True, "reward": 0})
+
+    runner.run_trial.side_effect = trial
+    job = next(job for job in bench.schedule([case_id], 1, 42) if job["arm"] == arm)
+    assert bench.valid(bench.execute_trial(runner, data, job, destination, {}, smoke=True))
+    commands = [call.args[0] for call in container.exec.call_args_list]
+    assert any("tar -C" in command for command in commands) == (arm == "exordio")
+    assert any("test ! -e /opt/exordio-starter.tar" in command for command in commands) == (
+        arm != "exordio"
+    )
+    assert any("git -C /app init" in command for command in commands) == (arm != "exordio")
+    assert any(init in command for command in commands) == (arm == "native")
+    container.write_file.assert_called_once_with("/logs/agent/submit", b"CODINGBENCH_SUBMIT\n")
+
+
 def test_default_run_needs_no_credentials_or_execution(campaign, monkeypatch, capsys) -> None:
     destination, data, runner, _ = campaign
     monkeypatch.delenv("OPENAI_API_KEY")

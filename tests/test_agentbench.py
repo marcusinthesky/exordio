@@ -9,7 +9,16 @@ from types import SimpleNamespace
 
 import pytest
 
-from bench.run import configuration, initialize_blank, instruction, render_seed, schedule, summarize
+from bench.run import (
+    configuration,
+    initialize_blank,
+    initialize_native,
+    instruction,
+    render_seed,
+    schedule,
+    summarize,
+    validate_prepared_image,
+)
 from tests.support import ROOT, answers, git
 
 
@@ -80,6 +89,20 @@ def test_schedule_contains_every_paired_repetition_once() -> None:
         assert job["id"] == f"{job['case']}-{job['repetition']:02d}-{job['arm']}"
 
 
+def test_go_rust_config_schedules_three_starters_per_case() -> None:
+    config = configuration(ROOT / "bench/config.go-rust.example.json")
+    cases = ["case013", "case027"]
+    assert config["cases"] == cases
+    jobs = schedule(cases, config["repetitions"], config["seed"])
+    assert len(jobs) == 18
+    assert Counter((job["case"], job["repetition"], job["arm"]) for job in jobs) == {
+        (case, repetition, arm): 1
+        for case in cases
+        for repetition in range(1, 4)
+        for arm in ("blank", "native", "exordio")
+    }
+
+
 NATIVE_INSTRUCTION = (
     "Implement the product, from scratch, in /app. It starts empty.\n"
     "Read the public interface. Submit explicitly. Hidden tests decide the score.\n"
@@ -133,7 +156,50 @@ def test_workspace_failure_is_not_treated_as_a_successful_seed() -> None:
         initialize_blank(Container(exit_code=1))
 
 
-@pytest.mark.parametrize("language", ["python", "typescript"])
+@pytest.mark.parametrize(
+    ("language", "command"),
+    [
+        ("go", "go mod init example.com/benchmark-project"),
+        ("rust", "cargo init --vcs none --bin --edition 2024 --name benchmark_project ."),
+    ],
+)
+def test_native_initializer_uses_neutral_project_names(language: str, command: str) -> None:
+    container = Container()
+    initialize_native(container, language)
+    assert len(container.events) == 1
+    assert command in container.events[0][1]
+
+
+@pytest.mark.parametrize(("language", "case"), [("go", "case013"), ("rust", "case027")])
+@pytest.mark.parametrize("monitor_error", [None, "audit failed"])
+def test_native_preflight_builds_under_the_monitor(language, case, monitor_error) -> None:
+    container = Container()
+    container.container_id = "prepared"
+    container.remove = lambda: container.events.append(("remove",))
+    monitor = SimpleNamespace(
+        start=lambda: container.events.append(("start",)),
+        stop=lambda: container.events.append(("stop",)) or [],
+        infra_error=monitor_error,
+    )
+    runner = SimpleNamespace(
+        Container=SimpleNamespace(start=lambda *_args, **_kwargs: container),
+        AccessMonitor=lambda _: monitor,
+    )
+    if monitor_error:
+        with pytest.raises(ValueError, match="native monitor rejected"):
+            validate_prepared_image(runner, "prepared", language, Path("/upstream"), case)
+    else:
+        validate_prepared_image(runner, "prepared", language, Path("/upstream"), case)
+    assert container.events[-5:] == [
+        ("start",),
+        ("exec", f"cd /app && just {language}::test"),
+        ("exec", f"cd /app && just {language}::build"),
+        ("stop",),
+        ("remove",),
+    ]
+
+
+@pytest.mark.parametrize("language", ["python", "typescript", "rust"])
 def test_rendered_starter_selects_only_the_task_language(
     template_source: Path, tmp_path: Path, language: str
 ) -> None:
@@ -170,12 +236,29 @@ def test_summary_compares_complete_paired_plans() -> None:
     assert summary["complete"] is True
     assert summary["valid_pairs"] == 2
     assert summary["paired_pass_rate_difference"] == 0.5
+    assert summary["aa_reference_pricing"]["blended_usd_per_million"] == pytest.approx(0.077)
     assert summary["arms"]["blank"]["pass_rate"] == 0.5
     assert summary["arms"]["exordio"]["pass_rate"] == 1.0
     for arm in summary["arms"].values():
         assert arm["total_tokens"] == 200
+        assert arm["aa_input_equivalent_tokens"] == 154
+        assert arm["aa_reference_cost_usd"] == pytest.approx(0.0000154)
         assert arm["cost_usd"] == 0.2
         assert arm["solve_seconds"] == 20
+
+
+def test_native_summary_keeps_each_control_comparison() -> None:
+    plan = schedule(["case013"], 1, 42)
+    results = {job["id"]: trial(int(job["arm"] != "blank")) for job in plan}
+    summary = summarize(plan, results)
+    assert summary["complete"]
+    assert summary["paired_pass_rate_difference"] == 1
+    assert summary["native_paired_pass_rate_difference"] == 0
+    assert summary["cases"]["case013"]["passes"] == {"blank": 0, "native": 1, "exordio": 1}
+    del results["case013-01-native"]
+    summary = summarize(plan, results)
+    assert not summary["complete"]
+    assert summary["valid_pairs"] == 1 and summary["valid_native_pairs"] == 0
 
 
 def test_summary_retains_agent_failures_and_separates_missing_and_invalid_attempts() -> None:
@@ -213,6 +296,8 @@ def test_summary_does_not_treat_partial_or_unknown_usage_as_complete(usage: dict
     assert summary["complete"] is True
     for arm in summary["arms"].values():
         assert arm["pass_rate"] == 1.0
+        assert arm["aa_reference_cost_usd"] is None
+        assert arm["aa_input_equivalent_tokens"] is None
         assert arm["total_tokens"] is arm["cost_usd"] is None
 
 
@@ -230,3 +315,19 @@ def test_native_collection_failure_remains_a_scored_failure() -> None:
     assert blank["pass_rate"] == 0
     assert summary["complete"] is True
     assert summary["paired_pass_rate_difference"] == 1
+    assert summary["cases"]["case001"]["attempt_diagnostics"]["case001-01-blank"] == {
+        "terminal_status": None,
+        "judge_error": True,
+        "executed_tests": None,
+    }
+
+
+def test_native_report_counts_include_errors_and_skips() -> None:
+    from bench.run import executed_test_counts
+
+    counts = {"total": 6, "passed": 2, "failed": 1, "error": 3, "skipped": 1}
+    final = {f"{key}_count": value for key, value in counts.items()} | {"counts_parsed": True}
+    assert executed_test_counts({"final": final | {"failed_tests": []}}) == counts
+    assert executed_test_counts({"final": final | {"counts_parsed": False}}) is None
+    assert executed_test_counts({"final": final | {"total_count": 2}}) is None
+    assert executed_test_counts([]) is None

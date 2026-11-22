@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import shutil
 import subprocess
 from pathlib import Path
@@ -20,7 +21,7 @@ from tests.support import (
 )
 
 
-def runtime(
+def devenv_run(
     repo: Path, *command: str, offline: bool = False, capture_output: bool = False
 ) -> subprocess.CompletedProcess[str]:
     env = clean_environment()
@@ -40,13 +41,29 @@ def runtime(
             }
         )
     return subprocess.run(
-        ["devenv", "shell", "--", "just", *command],
+        ["devenv", "shell", "--", *command],
         cwd=repo,
         env=env,
         check=True,
         text=True,
         capture_output=capture_output,
     )
+
+
+def runtime(
+    repo: Path, *command: str, offline: bool = False, capture_output: bool = False
+) -> subprocess.CompletedProcess[str]:
+    return devenv_run(repo, "just", *command, offline=offline, capture_output=capture_output)
+
+
+def exercise_python_launcher(repo: Path) -> None:
+    readme = (repo / "src/python/README.md").read_text()
+    command = shlex.split(
+        next(line for line in readme.splitlines() if " python -m example_app " in line)
+    )
+    for name in (command[-1], "Grace Hopper"):
+        result = devenv_run(repo, *command[:-1], name, offline=True, capture_output=True)
+        assert result.stdout.strip() == f"Hello, {name}!"
 
 
 def reject_rust_defect(repo: Path, command: str, diagnostic: str) -> None:
@@ -196,6 +213,8 @@ def exercise(
     before = git(repo, "diff", "--binary", "HEAD")
     runtime(repo, "check", offline=True)
     assert git(repo, "diff", "--binary", "HEAD") == before, "Checks rewrote tracked content"
+    if "python" in languages:
+        exercise_python_launcher(repo)
     if "rust" in languages:
         exercise_rust(repo)
     # Exercise the *generated commands* with deliberate defects, not just clean fixtures.
